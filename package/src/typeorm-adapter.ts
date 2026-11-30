@@ -7,6 +7,7 @@ import type { BetterAuthOptions, DBAdapter, DBTransactionAdapter, Where } from "
 import {
   DataSource,
   type DeleteResult,
+  type EntityMetadata,
   type FindOptionsWhere,
   In,
   LessThan,
@@ -23,16 +24,35 @@ import {
   type UpdateResult,
 } from "typeorm";
 
+/**
+ * The entity that owns a table name. When entities of different schemas or databases share the name, it is
+ * the one with neither, which is the table that the bare name points to.
+ */
+function findTableMetadata(dataSource: DataSource, tableName: string): EntityMetadata | undefined {
+  const matches = dataSource.entityMetadatas.filter((meta) => meta.tableName === tableName);
+  if (new Set(matches.map((meta) => meta.tablePath)).size <= 1) {
+    return matches[0];
+  }
+  return matches.find((meta) => meta.tablePath === tableName);
+}
+
+/** The table name with the schema and database of its entity, as the TypeORM driver writes it */
+function getTablePath(dataSource: DataSource, tableName: string): string {
+  return findTableMetadata(dataSource, tableName)?.tablePath ?? tableName;
+}
+
 function tryGetRepository(
   dataSource: DataSource,
   tableName: string,
   requiredFields?: string[],
 ): Repository<ObjectLiteral> | null {
   try {
-    const metadata = dataSource.entityMetadatas.find(
-      (meta) =>
-        meta.tableName === tableName || meta.name === tableName || meta.targetName === tableName,
-    );
+    const metadata =
+      findTableMetadata(dataSource, tableName) ??
+      dataSource.entityMetadatas.find(
+        (meta) =>
+          meta.tableName === tableName || meta.name === tableName || meta.targetName === tableName,
+      );
     if (!metadata) {
       return null;
     }
@@ -46,7 +66,7 @@ function tryGetRepository(
         }
       }
     }
-    return dataSource.getRepository(tableName);
+    return dataSource.getRepository(metadata.target);
   } catch {
     return null;
   }
@@ -54,6 +74,34 @@ function tryGetRepository(
 
 function escapeId(dataSource: DataSource, name: string): string {
   return dataSource.driver.escape(name);
+}
+
+function escapeTable(dataSource: DataSource, tableName: string): string {
+  const tablePath = getTablePath(dataSource, tableName);
+  if (tablePath === tableName) {
+    return escapeId(dataSource, tableName);
+  }
+  // SQL Server leaves the schema empty in `database..table`
+  return tablePath
+    .split(".")
+    .map((part) => (part ? escapeId(dataSource, part) : part))
+    .join(".");
+}
+
+function isSameTable(
+  dataSource: DataSource,
+  foreignKey: TableForeignKey,
+  tablePath: string,
+): boolean {
+  // The driver fills in the default schema and database, which a path may leave out
+  const actual = dataSource.driver.parseTableName(foreignKey);
+  const expected = dataSource.driver.parseTableName(tablePath);
+  // Not every driver reports them for a foreign key: SQLite can only reference its own database
+  return (
+    actual.tableName === expected.tableName &&
+    (!foreignKey.referencedSchema || actual.schema === expected.schema) &&
+    (!foreignKey.referencedDatabase || actual.database === expected.database)
+  );
 }
 
 function createParameterToken(dataSource: DataSource, index: number): string {
@@ -89,8 +137,10 @@ async function ensureTableExists(
   data: Record<string, unknown>,
   queryRunner: QueryRunner,
 ): Promise<void> {
-  const tableExists = await queryRunner.hasTable(tableName);
-  if (!tableExists) {
+  const tablePath = getTablePath(dataSource, tableName);
+  // `getTable` reads a qualified path with every driver, `hasTable` does not
+  const table = await queryRunner.getTable(tablePath);
+  if (!table) {
     const columns = Object.entries(data)
       .map(([key, value]) => {
         const escaped = escapeId(dataSource, key);
@@ -111,26 +161,23 @@ async function ensureTableExists(
       })
       .join(", ");
     await queryRunner.query(
-      `CREATE TABLE IF NOT EXISTS ${escapeId(dataSource, tableName)} (${columns})`,
+      `CREATE TABLE IF NOT EXISTS ${escapeTable(dataSource, tableName)} (${columns})`,
     );
   } else {
-    const table = await queryRunner.getTable(tableName);
-    if (table) {
-      const existingColumns = new Set(table.columns.map((col) => col.name));
-      for (const [key, value] of Object.entries(data)) {
-        if (!existingColumns.has(key)) {
-          const type =
-            typeof value === "boolean"
-              ? "boolean"
-              : typeof value === "number"
-                ? "integer"
-                : value instanceof Date
-                  ? getDateColumnType(dataSource)
-                  : "text";
-          await queryRunner.query(
-            `ALTER TABLE ${escapeId(dataSource, tableName)} ADD COLUMN ${escapeId(dataSource, key)} ${type}`,
-          );
-        }
+    const existingColumns = new Set(table.columns.map((col) => col.name));
+    for (const [key, value] of Object.entries(data)) {
+      if (!existingColumns.has(key)) {
+        const type =
+          typeof value === "boolean"
+            ? "boolean"
+            : typeof value === "number"
+              ? "integer"
+              : value instanceof Date
+                ? getDateColumnType(dataSource)
+                : "text";
+        await queryRunner.query(
+          `ALTER TABLE ${escapeTable(dataSource, tableName)} ADD COLUMN ${escapeId(dataSource, key)} ${type}`,
+        );
       }
     }
   }
@@ -897,7 +944,8 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         }
         const schemaModels = schema as unknown as Record<string, ModelSchema>;
 
-        let table = await queryRunner.getTable(tableName);
+        const tablePath = getTablePath(dataSource, tableName);
+        let table = await queryRunner.getTable(tablePath);
         if (!table) {
           return;
         }
@@ -908,7 +956,10 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
           }
 
           const columnName = field.fieldName || fieldName;
-          const referencedTableName = getModelName(field.references.model);
+          const referencedTablePath = getTablePath(
+            dataSource,
+            getModelName(field.references.model),
+          );
           const referencedColumnName = getReferenceColumnName(
             field.references.model,
             field.references.field,
@@ -919,16 +970,16 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
             (foreignKey) =>
               foreignKey.columnNames.length === 1 &&
               foreignKey.columnNames[0] === columnName &&
-              (foreignKey.referencedTableName !== referencedTableName ||
+              (!isSameTable(dataSource, foreignKey, referencedTablePath) ||
                 foreignKey.referencedColumnNames[0] !== referencedColumnName),
           );
 
           for (const foreignKey of staleForeignKeys) {
-            await queryRunner.dropForeignKey(tableName, foreignKey);
+            await queryRunner.dropForeignKey(tablePath, foreignKey);
           }
 
-          const refreshedTable = await queryRunner.getTable(tableName);
-          if (!refreshedTable || !(await queryRunner.hasTable(referencedTableName))) {
+          const refreshedTable = await queryRunner.getTable(tablePath);
+          if (!refreshedTable || !(await queryRunner.getTable(referencedTablePath))) {
             continue;
           }
           table = refreshedTable;
@@ -937,16 +988,16 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
             (foreignKey) =>
               foreignKey.columnNames.length === 1 &&
               foreignKey.columnNames[0] === columnName &&
-              foreignKey.referencedTableName === referencedTableName &&
+              isSameTable(dataSource, foreignKey, referencedTablePath) &&
               foreignKey.referencedColumnNames[0] === referencedColumnName,
           );
 
           if (!hasForeignKey) {
             await queryRunner.createForeignKey(
-              tableName,
+              tablePath,
               new TableForeignKey({
                 columnNames: [columnName],
-                referencedTableName,
+                referencedTableName: referencedTablePath,
                 referencedColumnNames: [referencedColumnName],
                 onDelete: (field.references.onDelete || "cascade").toUpperCase() as
                   | "NO ACTION"
@@ -1137,7 +1188,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
 
         let existingColumns: Set<string> | null = null;
         try {
-          const table = await queryRunner.getTable(tableName);
+          const table = await queryRunner.getTable(getTablePath(dataSource, tableName));
           if (table) {
             existingColumns = new Set(table.columns.map((col) => col.name));
           }
@@ -1206,7 +1257,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
           await synchronizeForeignKeys(queryRunner, model, tableName);
           updatedExistingColumns = null;
           try {
-            const table = await queryRunner.getTable(tableName);
+            const table = await queryRunner.getTable(getTablePath(dataSource, tableName));
             if (table) {
               updatedExistingColumns = new Set(table.columns.map((col) => col.name));
             }
@@ -1239,7 +1290,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
             await queryRunner.query("PRAGMA foreign_keys = OFF");
           }
           try {
-            const sql = `INSERT INTO ${escapeId(dataSource, tableName)} (${columns}) VALUES (${placeholders})`;
+            const sql = `INSERT INTO ${escapeTable(dataSource, tableName)} (${columns}) VALUES (${placeholders})`;
             await queryRunner.query(sql, values);
           } finally {
             if (isSqlite) {
@@ -1248,7 +1299,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
           }
 
           const rows = await queryRunner.query(
-            `SELECT * FROM ${escapeId(dataSource, tableName)} WHERE ${escapeId(dataSource, "id")} = ${createParameterToken(dataSource, 0)}`,
+            `SELECT * FROM ${escapeTable(dataSource, tableName)} WHERE ${escapeId(dataSource, "id")} = ${createParameterToken(dataSource, 0)}`,
             [mappedData.id],
           );
 
@@ -1278,7 +1329,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         const { queryRunner, release } = await acquireRunner(dataSource);
         try {
           const rows = await queryRunner.query(
-            `SELECT * FROM ${escapeId(dataSource, tableName)}${sql} LIMIT 1`,
+            `SELECT * FROM ${escapeTable(dataSource, tableName)}${sql} LIMIT 1`,
             params,
           );
           if (!rows[0]) {
@@ -1303,7 +1354,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         const tableName = getModelName(model);
         const { sql, params } = buildWhereSql(model, "findMany", where);
 
-        let query = `SELECT * FROM ${escapeId(dataSource, tableName)}${sql}`;
+        let query = `SELECT * FROM ${escapeTable(dataSource, tableName)}${sql}`;
 
         if (sortBy?.field) {
           let mappedSortField = getFieldName({ model, field: sortBy.field });
@@ -1343,7 +1394,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         const { queryRunner, release } = await acquireRunner(dataSource);
         try {
           const existing = await queryRunner.query(
-            `SELECT * FROM ${escapeId(dataSource, tableName)}${whereSql} LIMIT 1`,
+            `SELECT * FROM ${escapeTable(dataSource, tableName)}${whereSql} LIMIT 1`,
             whereParams,
           );
 
@@ -1364,13 +1415,13 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
 
           if (setClauses.length > 0) {
             await queryRunner.query(
-              `UPDATE ${escapeId(dataSource, tableName)} SET ${setClauses.join(", ")} WHERE ${escapeId(dataSource, "id")} = ${createParameterToken(dataSource, setValues.length)}`,
+              `UPDATE ${escapeTable(dataSource, tableName)} SET ${setClauses.join(", ")} WHERE ${escapeId(dataSource, "id")} = ${createParameterToken(dataSource, setValues.length)}`,
               [...setValues, existing[0].id],
             );
           }
 
           const result = await queryRunner.query(
-            `SELECT * FROM ${escapeId(dataSource, tableName)} WHERE ${escapeId(dataSource, "id")} = ${createParameterToken(dataSource, 0)}`,
+            `SELECT * FROM ${escapeTable(dataSource, tableName)} WHERE ${escapeId(dataSource, "id")} = ${createParameterToken(dataSource, 0)}`,
             [existing[0].id],
           );
 
@@ -1391,7 +1442,10 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
 
         const { queryRunner, release } = await acquireRunner(dataSource);
         try {
-          await queryRunner.query(`DELETE FROM ${escapeId(dataSource, tableName)}${sql}`, params);
+          await queryRunner.query(
+            `DELETE FROM ${escapeTable(dataSource, tableName)}${sql}`,
+            params,
+          );
         } finally {
           await release();
         }
@@ -1404,7 +1458,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         const { queryRunner, release } = await acquireRunner(dataSource);
         try {
           const result = await queryRunner.query(
-            `SELECT COUNT(*) as cnt FROM ${escapeId(dataSource, tableName)}${sql}`,
+            `SELECT COUNT(*) as cnt FROM ${escapeTable(dataSource, tableName)}${sql}`,
             params,
           );
           return Number(result[0]?.cnt ?? 0);
@@ -1447,7 +1501,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         const { queryRunner, release } = await acquireRunner(dataSource);
         try {
           const result = await queryRunner.query(
-            `UPDATE ${escapeId(dataSource, tableName)} SET ${setClauses.join(", ")}${whereSql}`,
+            `UPDATE ${escapeTable(dataSource, tableName)} SET ${setClauses.join(", ")}${whereSql}`,
             [...setValues, ...whereParams],
             true,
           );
@@ -1464,7 +1518,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
         const { queryRunner, release } = await acquireRunner(dataSource);
         try {
           const result = await queryRunner.query(
-            `DELETE FROM ${escapeId(dataSource, tableName)}${sql}`,
+            `DELETE FROM ${escapeTable(dataSource, tableName)}${sql}`,
             params,
             true,
           );
