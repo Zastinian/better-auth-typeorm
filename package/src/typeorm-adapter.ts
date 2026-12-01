@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BetterAuthError } from "better-auth";
@@ -26,14 +27,23 @@ import {
 
 /**
  * The entity that owns a table name. When entities of different schemas or databases share the name, it is
- * the one with neither, which is the table that the bare name points to.
+ * the one whose path is the bare name.
+ *
+ * @param dataSource - Data source containing the entity metadata.
+ * @param tableName - Table name configured for the auth model.
+ * @returns The matching entity metadata, if present.
+ * @throws {BetterAuthError} If the table name matches multiple qualified paths.
  */
 function findTableMetadata(dataSource: DataSource, tableName: string): EntityMetadata | undefined {
   const matches = dataSource.entityMetadatas.filter((meta) => meta.tableName === tableName);
   if (new Set(matches.map((meta) => meta.tablePath)).size <= 1) {
     return matches[0];
   }
-  return matches.find((meta) => meta.tablePath === tableName);
+  const unqualified = matches.find((meta) => meta.tablePath === tableName);
+  if (!unqualified) {
+    throw new BetterAuthError(`Ambiguous table name: ${tableName}`);
+  }
+  return unqualified;
 }
 
 /** The table name with the schema and database of its entity, as the TypeORM driver writes it */
@@ -41,31 +51,23 @@ function getTablePath(dataSource: DataSource, tableName: string): string {
   return findTableMetadata(dataSource, tableName)?.tablePath ?? tableName;
 }
 
+/**
+ * Gets the repository for the same table used by the raw adapter operations.
+ *
+ * @param dataSource - Data source containing the entity metadata.
+ * @param tableName - Table name configured for the auth model.
+ * @returns The matching repository, or null when lookup is unavailable.
+ * @throws {BetterAuthError} If the model matches multiple qualified paths.
+ */
 function tryGetRepository(
   dataSource: DataSource,
   tableName: string,
-  requiredFields?: string[],
 ): Repository<ObjectLiteral> | null {
+  const metadata = findTableMetadata(dataSource, tableName);
+  if (!metadata) {
+    return null;
+  }
   try {
-    const metadata =
-      findTableMetadata(dataSource, tableName) ??
-      dataSource.entityMetadatas.find(
-        (meta) =>
-          meta.tableName === tableName || meta.name === tableName || meta.targetName === tableName,
-      );
-    if (!metadata) {
-      return null;
-    }
-    if (requiredFields) {
-      for (const field of requiredFields) {
-        const hasColumn = metadata.columns.some(
-          (col) => col.propertyName === field || col.databaseName === field,
-        );
-        if (!hasColumn) {
-          return null;
-        }
-      }
-    }
     return dataSource.getRepository(metadata.target);
   } catch {
     return null;
@@ -93,10 +95,8 @@ function isSameTable(
   foreignKey: TableForeignKey,
   tablePath: string,
 ): boolean {
-  // The driver fills in the default schema and database, which a path may leave out
   const actual = dataSource.driver.parseTableName(foreignKey);
   const expected = dataSource.driver.parseTableName(tablePath);
-  // Not every driver reports them for a foreign key: SQLite can only reference its own database
   return (
     actual.tableName === expected.tableName &&
     (!foreignKey.referencedSchema || actual.schema === expected.schema) &&
@@ -138,7 +138,6 @@ async function ensureTableExists(
   queryRunner: QueryRunner,
 ): Promise<void> {
   const tablePath = getTablePath(dataSource, tableName);
-  // `getTable` reads a qualified path with every driver, `hasTable` does not
   const table = await queryRunner.getTable(tablePath);
   if (!table) {
     const columns = Object.entries(data)
@@ -965,37 +964,39 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
             field.references.field,
             schemaModels,
           );
-          const currentTable = table;
-          const staleForeignKeys = currentTable.foreignKeys.filter(
-            (foreignKey) =>
-              foreignKey.columnNames.length === 1 &&
-              foreignKey.columnNames[0] === columnName &&
-              (!isSameTable(dataSource, foreignKey, referencedTablePath) ||
-                foreignKey.referencedColumnNames[0] !== referencedColumnName),
-          );
-
-          for (const foreignKey of staleForeignKeys) {
-            await queryRunner.dropForeignKey(tablePath, foreignKey);
-          }
-
-          const refreshedTable = await queryRunner.getTable(tablePath);
-          if (!refreshedTable || !(await queryRunner.getTable(referencedTablePath))) {
+          const reference = await queryRunner.getTable(referencedTablePath);
+          if (!reference?.columns.some((column) => column.name === referencedColumnName)) {
             continue;
           }
-          table = refreshedTable;
 
-          const hasForeignKey = refreshedTable.foreignKeys.some(
+          const foreignKeys = table.foreignKeys.filter(
             (foreignKey) =>
-              foreignKey.columnNames.length === 1 &&
-              foreignKey.columnNames[0] === columnName &&
-              isSameTable(dataSource, foreignKey, referencedTablePath) &&
-              foreignKey.referencedColumnNames[0] === referencedColumnName,
+              foreignKey.columnNames.length === 1 && foreignKey.columnNames[0] === columnName,
+          );
+          const staleForeignKeys = foreignKeys.filter(
+            (foreignKey) =>
+              !isSameTable(dataSource, foreignKey, referencedTablePath) ||
+              foreignKey.referencedColumnNames[0] !== referencedColumnName,
           );
 
-          if (!hasForeignKey) {
+          if (foreignKeys.length === staleForeignKeys.length) {
+            const replacementName = staleForeignKeys.length
+              ? `FK_${createHash("sha256")
+                  .update(
+                    JSON.stringify([
+                      tablePath,
+                      columnName,
+                      referencedTablePath,
+                      referencedColumnName,
+                    ]),
+                  )
+                  .digest("hex")
+                  .slice(0, 27)}`
+              : undefined;
             await queryRunner.createForeignKey(
               tablePath,
               new TableForeignKey({
+                name: replacementName,
                 columnNames: [columnName],
                 referencedTableName: referencedTablePath,
                 referencedColumnNames: [referencedColumnName],
@@ -1007,6 +1008,14 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
                   | "SET DEFAULT",
               }),
             );
+          }
+
+          for (const foreignKey of staleForeignKeys) {
+            await queryRunner.dropForeignKey(tablePath, foreignKey);
+          }
+          table = await queryRunner.getTable(tablePath);
+          if (!table) {
+            return;
           }
         }
       }
