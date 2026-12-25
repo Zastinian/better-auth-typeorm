@@ -523,7 +523,7 @@ function generateEntity(
       columnOptions.push("nullable: true");
     }
 
-    if (fieldAttr.unique || dbField === "email" || dbField === "token") {
+    if (fieldAttr.unique) {
       columnOptions.push("unique: true");
     }
 
@@ -633,7 +633,7 @@ ${primaryColumnLength}            isPrimary: true,
         columnDef += "            isNullable: true,\n";
       }
 
-      if (fieldAttr.unique || dbField === "email" || dbField === "token") {
+      if (fieldAttr.unique) {
         columnDef += "            isUnique: true,\n";
       }
 
@@ -694,11 +694,7 @@ ${primaryColumnLength}            isPrimary: true,
           migrationCode += `      length: '${typeInfo.length}',\n`;
         }
         migrationCode += `      isNullable: ${!field.required},\n`;
-        if (
-          field.unique ||
-          (field.fieldName || name) === "email" ||
-          (field.fieldName || name) === "token"
-        ) {
+        if (field.unique) {
           migrationCode += "      isUnique: true,\n";
         }
         const defaultValue = formatDefaultValueForMigration(field);
@@ -739,11 +735,7 @@ ${primaryColumnLength}            isPrimary: true,
           migrationCode += `      length: '${typeInfo.length}',\n`;
         }
         migrationCode += `      isNullable: ${!field.required},\n`;
-        if (
-          field.unique ||
-          (field.fieldName || name) === "email" ||
-          (field.fieldName || name) === "token"
-        ) {
+        if (field.unique) {
           migrationCode += "      isUnique: true,\n";
         }
         const defaultValue = formatDefaultValueForMigration(field);
