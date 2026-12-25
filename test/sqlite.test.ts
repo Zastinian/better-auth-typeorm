@@ -451,6 +451,22 @@ describe("Organization Plugin", () => {
     expect(canceled?.status).toBe("canceled");
   });
 
+  test("should invite the same email again after a canceled invitation", async () => {
+    const ownerHeaders = await signInAndGetHeaders("orgowner@test.com", "password123");
+    const orgs = await auth.api.listOrganizations({ headers: ownerHeaders });
+    const org = orgs.find((o: { slug: string }) => o.slug === "test-org");
+
+    const invitation = await auth.api.createInvitation({
+      headers: ownerHeaders,
+      body: {
+        email: "orgcancel@test.com",
+        role: "member",
+        organizationId: org?.id,
+      },
+    });
+    expect(invitation.status).toBe("pending");
+  });
+
   test("should remove a member from organization", async () => {
     const ownerHeaders = await signInAndGetHeaders("orgowner@test.com", "password123");
     const orgs = await auth.api.listOrganizations({ headers: ownerHeaders });
@@ -491,6 +507,31 @@ describe("Organization Plugin", () => {
 
     const orgsAfter = await auth.api.listOrganizations({ headers });
     expect(orgsAfter.some((o: { slug: string }) => o.slug === "test-org")).toBe(false);
+  });
+});
+
+describe("Unique columns", () => {
+  async function isUniqueColumn(tableName: string, columnName: string) {
+    const inEntity = dataSource
+      .getMetadata(tableName)
+      .uniques.some((unique) => unique.columns.map((c) => c.databaseName).join() === columnName);
+    const queryRunner = dataSource.createQueryRunner();
+    const table = await queryRunner.getTable(tableName);
+    await queryRunner.release();
+    const inMigration = table?.uniques.some((unique) => unique.columnNames.join() === columnName);
+    return { entity: inEntity, migration: inMigration };
+  }
+
+  test("should keep user.email and session.token unique", async () => {
+    expect(await isUniqueColumn("user", "email")).toEqual({ entity: true, migration: true });
+    expect(await isUniqueColumn("session", "token")).toEqual({ entity: true, migration: true });
+  });
+
+  test("should not make invitation.email unique", async () => {
+    expect(await isUniqueColumn("invitation", "email")).toEqual({
+      entity: false,
+      migration: false,
+    });
   });
 });
 
