@@ -1736,7 +1736,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
             await schemaDataSource.initialize();
           }
           try {
-            const timestamp = Date.now();
+            const startTimestamp = Date.now();
             const typeormDir = path.resolve(options?.outputDir ?? "./typeorm");
             const migrationsDir = path.resolve(
               options?.migrationsDir ?? `${options?.outputDir ?? "./typeorm"}/migrations`,
@@ -1763,9 +1763,10 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
 
             const expectedTables = Object.keys(tables);
 
-            for (const modelName of expectedTables) {
+            for (const [index, modelName] of expectedTables.entries()) {
               const modelSchema = tables[modelName];
               const tableName = modelSchema.modelName;
+              const timestamp = startTimestamp + index;
 
               const tableExists = await queryRunner.hasTable(tableName);
 

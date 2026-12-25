@@ -1,7 +1,12 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
 import { DataSource, type DataSourceOptions, EntitySchema } from "typeorm";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { typeormAdapter } from "../package/src";
 import { createAuth, createEntities, describeTablePath } from "./table-path.suite";
 
 const databaseOptions: DataSourceOptions = {
@@ -20,6 +25,7 @@ const optionSchema = `${prefix}_option`;
 const otherSchema = `${prefix}_other`;
 const ambiguousSchema = `${prefix}_ambiguous`;
 const referenceSchema = `${prefix}_reference`;
+const migrationSchema = `${prefix}_migration`;
 const connection: DataSourceOptions = {
   ...databaseOptions,
   extra: { options: `-c search_path=${defaultSchema}` },
@@ -36,6 +42,7 @@ beforeAll(async () => {
     otherSchema,
     ambiguousSchema,
     referenceSchema,
+    migrationSchema,
   ]) {
     await fixtureDatabase.query(`CREATE SCHEMA "${schema}"`);
     createdSchemas.push(schema);
@@ -227,3 +234,30 @@ test("preserves the old foreign key until its replacement succeeds", async () =>
     }
   }
 });
+
+test("generates migrations that run in the order they were generated", async () => {
+  const outputDir = path.join(__dirname, "typeorm/postgres-migrations");
+  const options: DataSourceOptions = { ...connection, schema: migrationSchema };
+  const dataSource = new DataSource({
+    ...options,
+    migrations: [path.join(outputDir, "migrations/*.ts")],
+  });
+  fs.rmSync(outputDir, { recursive: true, force: true });
+
+  try {
+    const auth = betterAuth({
+      database: typeormAdapter(new DataSource(options), { outputDir }),
+      plugins: [organization()],
+    });
+    const { adapter } = await auth.$context;
+    await adapter.createSchema?.(auth.options);
+
+    await dataSource.initialize();
+    expect(await dataSource.runMigrations()).toHaveLength(7);
+  } finally {
+    if (dataSource.isInitialized) {
+      await dataSource.destroy();
+    }
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  }
+}, 60_000);
