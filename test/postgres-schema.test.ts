@@ -26,6 +26,7 @@ const otherSchema = `${prefix}_other`;
 const ambiguousSchema = `${prefix}_ambiguous`;
 const referenceSchema = `${prefix}_reference`;
 const migrationSchema = `${prefix}_migration`;
+const pluralSchema = `${prefix}_plural`;
 const connection: DataSourceOptions = {
   ...databaseOptions,
   extra: { options: `-c search_path=${defaultSchema}` },
@@ -43,6 +44,7 @@ beforeAll(async () => {
     ambiguousSchema,
     referenceSchema,
     migrationSchema,
+    pluralSchema,
   ]) {
     await fixtureDatabase.query(`CREATE SCHEMA "${schema}"`);
     createdSchemas.push(schema);
@@ -254,6 +256,44 @@ test("generates migrations that run in the order they were generated", async () 
 
     await dataSource.initialize();
     expect(await dataSource.runMigrations()).toHaveLength(7);
+  } finally {
+    if (dataSource.isInitialized) {
+      await dataSource.destroy();
+    }
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("generates the tables that usePlural looks for", async () => {
+  const outputDir = path.join(__dirname, "typeorm/postgres-plural");
+  const options: DataSourceOptions = { ...connection, schema: pluralSchema };
+  const dataSource = new DataSource({
+    ...options,
+    entities: [path.join(outputDir, "entities/*.ts")],
+    migrations: [path.join(outputDir, "migrations/*.ts")],
+  });
+  fs.rmSync(outputDir, { recursive: true, force: true });
+
+  try {
+    const auth = betterAuth({
+      secret: "a-secret-only-for-the-tests-of-the-adapter",
+      baseURL: "http://localhost:3000",
+      database: typeormAdapter(dataSource, { outputDir, usePlural: true }),
+      emailAndPassword: { enabled: true },
+    });
+    const { adapter } = await auth.$context;
+    await adapter.createSchema?.(auth.options);
+
+    await dataSource.initialize();
+    await dataSource.runMigrations();
+
+    const tables = dataSource.entityMetadatas.map((meta) => meta.tableName);
+    expect(tables.sort()).toEqual(["accounts", "sessions", "users", "verifications"]);
+
+    const body = { email: "plural@test.com", password: "password123" };
+    const { user } = await auth.api.signUpEmail({ body: { ...body, name: "Plural" } });
+    const signedIn = await auth.api.signInEmail({ body });
+    expect(signedIn.user.id).toBe(user.id);
   } finally {
     if (dataSource.isInitialized) {
       await dataSource.destroy();

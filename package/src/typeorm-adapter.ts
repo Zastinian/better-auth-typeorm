@@ -269,6 +269,16 @@ function findReferencedModel(
   );
 }
 
+/** The tables with the names that Better Auth uses in the queries when `usePlural` is on */
+function pluralizeTables(tables: Record<string, ModelSchema>): Record<string, ModelSchema> {
+  return Object.fromEntries(
+    Object.entries(tables).map(([key, table]) => [
+      key,
+      { ...table, modelName: `${table.modelName}s` },
+    ]),
+  );
+}
+
 function getReferenceTableName(
   referencedModel: string,
   schemas?: Record<string, ModelSchema>,
@@ -1718,7 +1728,8 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
           }
         },
 
-        async createSchema({ tables, file }) {
+        async createSchema({ tables: authTables, file }) {
+          const tables = options?.usePlural ? pluralizeTables(authTables) : authTables;
           let schemaDataSource = dataSource;
           let destroySchemaDataSource = false;
 
