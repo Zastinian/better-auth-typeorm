@@ -128,6 +128,16 @@ database: typeormAdapter(dataSource, {
 
 The related entity must also be registered in the same TypeORM `DataSource` (through `entities`, `autoLoadEntities`, or the equivalent framework module configuration). The adapter cannot resolve relation metadata for an entity that TypeORM has not registered.
 
+### Plural Table Names
+
+By default the tables have singular names (`user`, `session`). With `usePlural` both the queries and the generated files use the plural ones (`users`, `sessions`):
+
+```typescript
+database: typeormAdapter(dataSource, {
+  usePlural: true,
+});
+```
+
 ### Enable Soft Delete
 
 You can enable soft delete for entities by passing list of entities that should use soft delete by passing softDeleteEnabledEntities option to the adapter:
