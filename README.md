@@ -113,6 +113,21 @@ export const dataSource = new DataSource({
 });
 ```
 
+### Entity Names
+
+The generated classes and files are named after the Better Auth models: `User`, `Session`, `Account`. Use `entityNames` to give them other names, for example when another entity of your project is already called `User`:
+
+```typescript
+database: typeormAdapter(dataSource, {
+  entityNames: {
+    user: "AdminUser",
+    session: "AdminSession",
+  },
+});
+```
+
+`auth generate` then writes `AdminUser.ts` with `class AdminUser`, and the relations of the other entities point to it. The keys are the names of the models, not of the tables. The name of a table still comes from `modelName` in the Better Auth options. If you have generated the entities before, delete the files with the old names.
+
 ### Relation Column Types
 
 Reference-backed fields generate both a scalar column and a TypeORM relation. By default, the adapter derives the foreign-key type from the referenced field. For custom entities, such as a UUID primary key in an `ImageEntity`, use `columnTypeOverrides` when the referenced entity is not part of the generated Better Auth schema:
