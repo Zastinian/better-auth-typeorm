@@ -221,6 +221,17 @@ function toPascalCase(value: string): string {
     .join("");
 }
 
+/** Class name of the generated entity: `entityNames` of the options, or the name of the model. */
+function getEntityClassName(modelName: string, options?: TypeormAdapterOptions): string {
+  return options?.entityNames?.[modelName] ?? toPascalCase(modelName);
+}
+
+function getEntityFileName(modelName: string, options?: TypeormAdapterOptions): string {
+  const name =
+    options?.entityNames?.[modelName] ?? modelName.charAt(0).toUpperCase() + modelName.slice(1);
+  return `${name}.ts`;
+}
+
 function toRelationPropertyName(fieldName: string): string {
   if (fieldName.endsWith("Id") && fieldName.length > 2) {
     return fieldName.slice(0, -2);
@@ -472,7 +483,7 @@ function generateEntity(
   schemas?: Record<string, ModelSchema>,
   options?: TypeormAdapterOptions,
 ): string {
-  const className = toPascalCase(modelName);
+  const className = getEntityClassName(modelName, options);
   const tableName = modelSchema.modelName;
   const referencedModels = new Set<string>();
   const typeormImports = new Set(["Column", "Entity", "Index", "PrimaryColumn"]);
@@ -487,9 +498,8 @@ function generateEntity(
 
   const imports = [`import { ${Array.from(typeormImports).sort().join(", ")} } from 'typeorm';`];
   for (const referencedModel of Array.from(referencedModels).sort()) {
-    imports.push(
-      `import { ${toPascalCase(referencedModel)} } from './${toPascalCase(referencedModel)}';`,
-    );
+    const referencedClass = getEntityClassName(referencedModel, options);
+    imports.push(`import { ${referencedClass} } from './${referencedClass}';`);
   }
   imports.push("");
   let entityCode = `@Entity('${tableName}')\nexport class ${className} {\n`;
@@ -552,7 +562,7 @@ function generateEntity(
     entityCode += `  ${fieldName}${nullableModifier}: ${tsType}${nullableType};\n\n`;
 
     if (fieldAttr.references) {
-      const relationClass = toPascalCase(fieldAttr.references.model);
+      const relationClass = getEntityClassName(fieldAttr.references.model, options);
       const relationPropertyName = toRelationPropertyName(fieldName);
       entityCode += `  @ManyToOne(() => ${relationClass}, { onDelete: '${(fieldAttr.references.onDelete || "cascade").toUpperCase()}', nullable: ${fieldAttr.required ? "false" : "true"} })\n`;
       entityCode += `  @JoinColumn({ name: '${dbField}', referencedColumnName: '${fieldAttr.references.field}' })\n`;
@@ -780,6 +790,8 @@ export interface TypeormAdapterOptions {
   softDeleteEnabledEntities?: string[];
   enableSchemaSync?: boolean;
   columnTypeOverrides?: Record<string, Record<string, string>>;
+  /** Class and file names of the generated entities, by model: `{ user: "AdminUser" }`. */
+  entityNames?: Record<string, string>;
   disableTransactions?: boolean;
 }
 
@@ -1769,10 +1781,8 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
                 tables,
                 options,
               );
-              const entityPath = path.join(
-                entitiesDir,
-                `${modelName.charAt(0).toUpperCase() + modelName.slice(1)}.ts`,
-              );
+              const entityFileName = getEntityFileName(modelName, options);
+              const entityPath = path.join(entitiesDir, entityFileName);
 
               if (!tableExists) {
                 const migrationFileName = `${timestamp}-create-${modelName}.ts`;
@@ -1791,7 +1801,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
                 fs.writeFileSync(entityPath, entityCode);
 
                 changelogContent += `- CREATE Migration: migrations/${migrationFileName}\n`;
-                changelogContent += `- Entity: entities/${modelName.charAt(0).toUpperCase() + modelName.slice(1)}.ts\n\n`;
+                changelogContent += `- Entity: entities/${entityFileName}\n\n`;
                 hasChanges = true;
               } else {
                 const table = await queryRunner.getTable(tableName);
@@ -1842,7 +1852,7 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
                   fs.writeFileSync(entityPath, entityCode);
 
                   changelogContent += `- ALTER Migration: migrations/${migrationFileName}\n`;
-                  changelogContent += `- Updated Entity: entities/${modelName.charAt(0).toUpperCase() + modelName.slice(1)}.ts\n`;
+                  changelogContent += `- Updated Entity: entities/${entityFileName}\n`;
 
                   if (addColumns.length > 0) {
                     changelogContent += `  - Added columns: ${addColumns.map((col) => col.field.fieldName || col.name).join(", ")}\n`;
@@ -1857,12 +1867,12 @@ export const typeormAdapter = (dataSource: DataSource, options?: TypeormAdapterO
                     const existingContent = fs.readFileSync(entityPath, "utf-8");
                     if (existingContent !== entityCode) {
                       fs.writeFileSync(entityPath, entityCode);
-                      changelogContent += `- Updated entity: entities/${modelName.charAt(0).toUpperCase() + modelName.slice(1)}.ts\n\n`;
+                      changelogContent += `- Updated entity: entities/${entityFileName}\n\n`;
                       hasChanges = true;
                     }
                   } else {
                     fs.writeFileSync(entityPath, entityCode);
-                    changelogContent += `- Generated missing entity: entities/${modelName.charAt(0).toUpperCase() + modelName.slice(1)}.ts\n\n`;
+                    changelogContent += `- Generated missing entity: entities/${entityFileName}\n\n`;
                     hasChanges = true;
                   }
                 }
